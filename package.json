@@ -1,0 +1,26 @@
+{
+	"name": "subagent",
+	"version": "0.1.0",
+	"description": "Subagent tool for pi: delegate self-contained tasks to specialized agents running in isolated pi subprocesses.",
+	"keywords": [
+		"pi-package",
+		"pi-extension",
+		"subagent",
+		"agents",
+		"delegation"
+	],
+	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/m0rtadelo/subagent.git"
+	},
+	"bugs": {
+		"url": "https://github.com/m0rtadelo/subagent/issues"
+	},
+	"homepage": "https://github.com/m0rtadelo/subagent#readme",
+	"pi": {
+		"extensions": [
+			"./index.ts"
+		]
+	}
+}
