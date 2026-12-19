@@ -3,6 +3,18 @@
 Small pi extension that adds a `subagent` tool for delegating tasks to specialized
 agents. Each agent runs in a fresh `pi` subprocess with an isolated context window.
 
+## Install
+
+With pi installed ([pi.dev](https://pi.dev)):
+
+```sh
+pi install git:github.com/m0rtadelo/subagent
+```
+
+Or clone the repo and point pi at the directory (e.g. symlink it into
+`~/.pi/agent/extensions/`). The extension has no runtime dependencies: pi
+supplies `@earendil-works/*` and `typebox`.
+
 ## How it works
 
 - Agent definitions are markdown files with YAML frontmatter:
