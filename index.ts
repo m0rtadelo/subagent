@@ -27,6 +27,7 @@
  */
 
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -40,7 +41,7 @@ import {
 	type ExtensionAPI,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { Markdown, Text } from "@earendil-works/pi-tui";
+import { Markdown, matchesKey, Text, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
 // ---------------------------------------------------------------------------
@@ -116,6 +117,9 @@ interface SubagentProgress {
 	toolCalls: number;
 	lastText: string;
 	stats: SubagentStats;
+	runId?: string;
+	/** Plain-text tail of the live transcript for the expanded partial card. */
+	liveTail?: string;
 }
 
 /** Details carried on partial and final tool results for custom rendering. */
@@ -123,6 +127,8 @@ interface SubagentDetails {
 	agent: string;
 	source: "user" | "project";
 	task: string;
+	runId?: string;
+	transcriptPath?: string;
 	streaming?: boolean;
 	status?: SubagentStatus;
 	startedAt?: number;
@@ -130,6 +136,7 @@ interface SubagentDetails {
 	lastTool?: string;
 	toolCalls?: number;
 	lastText?: string;
+	liveTail?: string;
 	stats?: SubagentStats;
 	footer?: string;
 	timeoutMs?: number;
@@ -302,11 +309,660 @@ function getPiInvocation(args: string[]): { command: string; args: string[] } {
 	return { command: "pi", args };
 }
 
+// ---------------------------------------------------------------------------
+// Run persistence and live transcript
+// ---------------------------------------------------------------------------
+
+const RUNS_ROOT = path.join(getAgentDir(), "subagent-runs");
+
+type RunStatus = "running" | "ok" | "error" | "timeout" | "aborted" | "interrupted";
+
+interface SubagentRunMeta {
+	runId: string;
+	sessionKey: string;
+	sessionId?: string;
+	sessionFile?: string;
+	parentPid: number;
+	agent: string;
+	source: "user" | "project";
+	task: string;
+	cwd: string;
+	toolCallId?: string;
+	startedAt: number;
+	endedAt?: number;
+	status: RunStatus;
+	error?: string;
+	exitCode?: number;
+	timeoutMs: number;
+	model?: string;
+	thinking?: string;
+	stats: SubagentStats;
+	output?: string;
+	transcriptPath: string;
+}
+
+type RunEntry =
+	| { kind: "assistant"; ts: number; text: string; thinking: string; streaming?: boolean; error?: string }
+	| {
+			kind: "tool";
+			ts: number;
+			id: string;
+			name: string;
+			args: string;
+			status: "running" | "ok" | "error";
+			durationMs?: number;
+			summary?: string;
+	  };
+
+type TranscriptRecord =
+	| { type: "assistant"; ts: number; text?: string; thinking?: string; error?: string }
+	| { type: "tool_start"; ts: number; id: string; name: string; args: string }
+	| { type: "tool_end"; ts: number; id: string; name: string; ok: boolean; durationMs?: number; summary?: string };
+
+interface LiveRun {
+	meta: SubagentRunMeta;
+	entries: RunEntry[];
+	listeners: Set<() => void>;
+}
+
+const activeRuns = new Map<string, LiveRun>();
+
+function safeSessionKey(raw: string): string {
+	return raw.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || "session";
+}
+
+/** Stable directory key for the parent session that owns a run. */
+function getSessionKey(ctx: ExtensionContext | any): string {
+	try {
+		const id = ctx?.sessionManager?.getSessionId?.();
+		if (typeof id === "string" && id.trim()) return safeSessionKey(id.trim());
+		const file = ctx?.sessionManager?.getSessionFile?.();
+		if (typeof file === "string" && file.trim()) {
+			return safeSessionKey(path.basename(file, path.extname(file)));
+		}
+	} catch {
+		/* ignore */
+	}
+	return `ephemeral-${process.pid}`;
+}
+
+function getSessionInfo(ctx: ExtensionContext | any): { sessionId?: string; sessionFile?: string } {
+	try {
+		const sessionId = ctx?.sessionManager?.getSessionId?.();
+		const sessionFile = ctx?.sessionManager?.getSessionFile?.();
+		return {
+			sessionId: typeof sessionId === "string" && sessionId ? sessionId : undefined,
+			sessionFile: typeof sessionFile === "string" && sessionFile ? sessionFile : undefined,
+		};
+	} catch {
+		return {};
+	}
+}
+
+function summarizeArgs(args: unknown): string {
+	let text: string;
+	try {
+		text = typeof args === "string" ? args : JSON.stringify(args ?? {});
+	} catch {
+		text = String(args);
+	}
+	text = text.replace(/\s+/g, " ").trim();
+	return text.length > 240 ? `${text.slice(0, 239)}…` : text;
+}
+
+function summarizeToolResult(result: unknown, isError: boolean): string {
+	if (!isError) return "";
+	try {
+		const content = (result as any)?.content;
+		const text = Array.isArray(content)
+			? content
+					.filter((c: any) => c?.type === "text" && typeof c.text === "string")
+					.map((c: any) => c.text)
+					.join(" ")
+			: "";
+		const clean = text.replace(/\s+/g, " ").trim();
+		if (!clean) return "error";
+		return clean.length > 300 ? `${clean.slice(0, 299)}…` : clean;
+	} catch {
+		return "error";
+	}
+}
+
+function notifyLive(live: LiveRun): void {
+	for (const listener of live.listeners) {
+		try {
+			listener();
+		} catch {
+			/* ignore UI subscriber errors */
+		}
+	}
+}
+
+function appendTranscript(live: LiveRun, record: TranscriptRecord): void {
+	try {
+		fs.appendFileSync(live.meta.transcriptPath, `${JSON.stringify(record)}\n`, { encoding: "utf-8", mode: 0o600 });
+	} catch {
+		/* logging must never break a subagent run */
+	}
+}
+
+function writeMetaFile(meta: SubagentRunMeta): void {
+	try {
+		const metaPath = path.join(path.dirname(meta.transcriptPath), "meta.json");
+		fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2), { encoding: "utf-8", mode: 0o600 });
+	} catch {
+		/* ignore */
+	}
+}
+
+function writeSessionInfo(sessionDir: string, sessionKey: string, info: { sessionId?: string; sessionFile?: string }): void {
+	try {
+		const infoPath = path.join(sessionDir, "session.json");
+		fs.writeFileSync(
+			infoPath,
+			JSON.stringify(
+				{
+					sessionKey,
+					sessionId: info.sessionId,
+					sessionFile: info.sessionFile,
+					pid: process.pid,
+					updatedAt: Date.now(),
+				},
+				null,
+				2,
+			),
+			{ encoding: "utf-8", mode: 0o600 },
+		);
+	} catch {
+		/* ignore */
+	}
+}
+
+function isPidAlive(pid: number): boolean {
+	if (!Number.isInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (err: any) {
+		return err?.code === "EPERM";
+	}
+}
+
+/** Keep run logs only for the current session; prune other sessions whose owner process is gone. */
+function pruneOtherSessions(currentKey: string): void {
+	let entries: fs.Dirent[];
+	try {
+		entries = fs.readdirSync(RUNS_ROOT, { withFileTypes: true });
+	} catch {
+		return;
+	}
+	for (const entry of entries) {
+		if (!entry.isDirectory() || entry.name === currentKey) continue;
+		const dir = path.join(RUNS_ROOT, entry.name);
+		let ownerPid: number | undefined;
+		try {
+			const info = JSON.parse(fs.readFileSync(path.join(dir, "session.json"), "utf-8"));
+			if (typeof info?.pid === "number") ownerPid = info.pid;
+		} catch {
+			/* fall through to scanning run metas */
+		}
+		if (ownerPid === undefined) {
+			try {
+				for (const name of fs.readdirSync(dir)) {
+					const metaPath = path.join(dir, name, "meta.json");
+					try {
+						const meta = JSON.parse(fs.readFileSync(metaPath, "utf-8"));
+						if (typeof meta?.parentPid === "number") {
+							ownerPid = meta.parentPid;
+							break;
+						}
+					} catch {
+						/* ignore */
+					}
+				}
+			} catch {
+				/* ignore */
+			}
+		}
+		if (ownerPid !== undefined && isPidAlive(ownerPid)) continue;
+		try {
+			fs.rmSync(dir, { recursive: true, force: true });
+		} catch {
+			/* ignore */
+		}
+	}
+}
+
+function parseTranscript(transcriptPath: string): RunEntry[] {
+	let content: string;
+	try {
+		content = fs.readFileSync(transcriptPath, "utf-8");
+	} catch {
+		return [];
+	}
+	const entries: RunEntry[] = [];
+	for (const line of content.split("\n")) {
+		if (!line.trim()) continue;
+		let rec: TranscriptRecord;
+		try {
+			rec = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		if (rec.type === "assistant") {
+			entries.push({
+				kind: "assistant",
+				ts: rec.ts,
+				text: rec.text ?? "",
+				thinking: rec.thinking ?? "",
+				error: rec.error,
+			});
+		} else if (rec.type === "tool_start") {
+			entries.push({
+				kind: "tool",
+				ts: rec.ts,
+				id: rec.id,
+				name: rec.name,
+				args: rec.args,
+				status: "running",
+			});
+		} else if (rec.type === "tool_end") {
+			let target: Extract<RunEntry, { kind: "tool" }> | undefined;
+			for (let i = entries.length - 1; i >= 0; i--) {
+				const candidate = entries[i]!;
+				if (candidate.kind === "tool" && candidate.id === rec.id) {
+					target = candidate;
+					break;
+				}
+			}
+			if (target) {
+				target.status = rec.ok ? "ok" : "error";
+				target.durationMs = rec.durationMs;
+				target.summary = rec.summary;
+			}
+		}
+	}
+	return entries;
+}
+
+function loadRunsFromDisk(sessionKey: string): SubagentRunMeta[] {
+	const sessionDir = path.join(RUNS_ROOT, sessionKey);
+	let entries: fs.Dirent[];
+	try {
+		entries = fs.readdirSync(sessionDir, { withFileTypes: true });
+	} catch {
+		return [];
+	}
+	const runs: SubagentRunMeta[] = [];
+	for (const entry of entries) {
+		if (!entry.isDirectory()) continue;
+		try {
+			const meta = JSON.parse(
+				fs.readFileSync(path.join(sessionDir, entry.name, "meta.json"), "utf-8"),
+			) as SubagentRunMeta;
+			if (!meta || typeof meta.runId !== "string") continue;
+			if (meta.status === "running" && !activeRuns.has(meta.runId)) meta.status = "interrupted";
+			runs.push(meta);
+		} catch {
+			/* ignore incomplete runs */
+		}
+	}
+	return runs;
+}
+
+function getAllRuns(sessionKey: string): SubagentRunMeta[] {
+	const byId = new Map<string, SubagentRunMeta>();
+	for (const meta of loadRunsFromDisk(sessionKey)) byId.set(meta.runId, meta);
+	for (const live of activeRuns.values()) {
+		if (live.meta.sessionKey === sessionKey) byId.set(live.meta.runId, live.meta);
+	}
+	return [...byId.values()].sort((a, b) => b.startedAt - a.startedAt);
+}
+
+function resolveRun(sessionKey: string, ref: string | undefined): SubagentRunMeta | undefined {
+	const runs = getAllRuns(sessionKey);
+	const wanted = (ref ?? "").trim();
+	if (!wanted || wanted.toLowerCase() === "last") return runs[0];
+	const exact = runs.find((r) => r.runId === wanted);
+	if (exact) return exact;
+	const prefixed = runs.filter((r) => r.runId.startsWith(wanted));
+	if (prefixed.length > 0) return prefixed[0];
+	return runs.find((r) => r.runId.includes(wanted));
+}
+
+function deleteFinishedRuns(sessionKey: string): number {
+	const sessionDir = path.join(RUNS_ROOT, sessionKey);
+	let entries: fs.Dirent[];
+	try {
+		entries = fs.readdirSync(sessionDir, { withFileTypes: true });
+	} catch {
+		return 0;
+	}
+	let removed = 0;
+	for (const entry of entries) {
+		if (!entry.isDirectory()) continue;
+		if (activeRuns.has(entry.name)) continue;
+		try {
+			fs.rmSync(path.join(sessionDir, entry.name), { recursive: true, force: true });
+			removed++;
+		} catch {
+			/* ignore */
+		}
+	}
+	return removed;
+}
+
+function formatRunStatus(status: RunStatus): string {
+	switch (status) {
+		case "running":
+			return "running";
+		case "ok":
+			return "ok";
+		case "error":
+			return "error";
+		case "timeout":
+			return "timeout";
+		case "aborted":
+			return "aborted";
+		default:
+			return "interrupted";
+	}
+}
+
+function runElapsedMs(meta: SubagentRunMeta): number {
+	return Math.max(0, (meta.endedAt ?? Date.now()) - meta.startedAt);
+}
+
+/** Recent plain-text tail of a live transcript (for the expanded partial card). */
+function buildLiveTail(entries: RunEntry[], maxLines = 16): string {
+	const lines: string[] = [];
+	for (const entry of entries) {
+		if (entry.kind === "assistant") {
+			if (entry.thinking.trim()) {
+				for (const line of entry.thinking.trim().split(/\r?\n/)) lines.push(`[thinking] ${line}`);
+			}
+			if (entry.text.trim()) {
+				for (const line of entry.text.trim().split(/\r?\n/)) lines.push(line);
+			}
+			if (entry.error) lines.push(`error: ${entry.error}`);
+		} else {
+			lines.push(`● ${entry.name}${entry.args ? ` ${entry.args}` : ""}`);
+			if (entry.status === "running") lines.push("  … running");
+			else if (entry.status === "ok") lines.push(`  ✓ ok${entry.durationMs !== undefined ? ` ${formatDuration(entry.durationMs)}` : ""}`);
+			else lines.push(`  ✗ error${entry.durationMs !== undefined ? ` ${formatDuration(entry.durationMs)}` : ""}${entry.summary ? ` — ${entry.summary}` : ""}`);
+		}
+	}
+	return lines.slice(-maxLines).join("\n");
+}
+
+function makeRunId(agentName: string): string {
+	const now = new Date();
+	const pad = (n: number) => String(n).padStart(2, "0");
+	const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+	const safeAgent = agentName.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 24) || "agent";
+	return `${stamp}-${safeAgent}-${randomBytes(3).toString("hex")}`;
+}
+
+function formatClock(ts: number): string {
+	const d = new Date(ts);
+	return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+function formatRunSummary(meta: SubagentRunMeta): string {
+	const stats = meta.stats;
+	const turns = `${stats.turns} turn${stats.turns === 1 ? "" : "s"}`;
+	const tools = `${stats.toolCalls} tool${stats.toolCalls === 1 ? "" : "s"}`;
+	const tokens = `in ${formatTokens(stats.input)} · out ${formatTokens(stats.output)}`;
+	const ctxLabel = stats.contextUsed > 0 ? ` · ctx ${formatTokens(stats.contextUsed)}` : "";
+	return `${turns} · ${tools} · ${tokens}${ctxLabel}`;
+}
+
+function runListLabel(meta: SubagentRunMeta): string {
+	const task = meta.task.replace(/\s+/g, " ").trim();
+	const preview = task.length > 70 ? `${task.slice(0, 69)}…` : task;
+	return `[${formatRunStatus(meta.status)}] ${meta.agent} · ${formatClock(meta.startedAt)} · ${formatDuration(runElapsedMs(meta))} · ${meta.runId}\n  ${preview}`;
+}
+
+type ThinkingMode = "full" | "collapsed" | "hidden";
+
+function buildTranscriptBlocks(
+	entries: RunEntry[],
+	width: number,
+	theme: any,
+	thinkingMode: ThinkingMode,
+): string[][] {
+	const blocks: string[][] = [];
+	const wrap = (
+		text: string,
+		style: (line: string) => string,
+		firstPrefix = "",
+		restPrefix = firstPrefix,
+	): string[] => {
+		const available = Math.max(10, width - Math.max(firstPrefix.length, restPrefix.length));
+		const wrapped = wrapTextWithAnsi(text, available);
+		return wrapped.map((line, i) => `${i === 0 ? firstPrefix : restPrefix}${style(line)}`);
+	};
+	for (const entry of entries) {
+		if (entry.kind === "assistant") {
+			const block: string[] = [];
+			const thinking = entry.thinking.trim();
+			if (thinking && thinkingMode !== "hidden") {
+				block.push(theme.fg("thinkingText", "✻ thinking"));
+				const wrapped = wrapTextWithAnsi(thinking, Math.max(10, width - 4));
+				const limit = thinkingMode === "collapsed" ? 4 : wrapped.length;
+				for (const line of wrapped.slice(0, limit)) block.push(`  ${theme.fg("thinkingText", line)}`);
+				if (wrapped.length > limit) {
+					block.push(theme.fg("dim", `  … ${wrapped.length - limit} more thinking lines (t to expand)`));
+				}
+			}
+			const text = entry.text.trim();
+			if (text) {
+				if (block.length > 0) block.push("");
+				block.push(...wrap(text, (l) => l, "", ""));
+			}
+			if (entry.error) {
+				if (block.length > 0) block.push("");
+				block.push(...wrap(`error: ${entry.error}`, (l) => theme.fg("error", l), "✗ ", "  "));
+			}
+			if (block.length === 0 && entry.streaming) block.push(theme.fg("dim", "… waiting for output"));
+			if (block.length > 0) blocks.push(block);
+		} else {
+			const block: string[] = [];
+			const raw = `${entry.name}${entry.args ? ` ${entry.args}` : ""}`;
+			const wrapped = wrapTextWithAnsi(raw, Math.max(10, width - 4));
+			wrapped.forEach((line, i) => {
+				block.push(`${i === 0 ? theme.fg("accent", "● ") : "  "}${theme.fg("toolTitle", line)}`);
+			});
+			const dur = entry.durationMs !== undefined ? ` ${formatDuration(entry.durationMs)}` : "";
+			if (entry.status === "running") {
+				block.push(theme.fg("warning", "  … running"));
+			} else if (entry.status === "ok") {
+				block.push(theme.fg("success", "  ✓ ok") + theme.fg("muted", dur));
+			} else {
+				block.push(theme.fg("error", "  ✗ error") + theme.fg("muted", dur));
+				if (entry.summary) block.push(...wrap(entry.summary, (l) => theme.fg("error", l), "    ", "    "));
+			}
+			blocks.push(block);
+		}
+	}
+	return blocks;
+}
+
+function statusColor(status: RunStatus): "success" | "accent" | "warning" | "error" {
+	switch (status) {
+		case "ok":
+			return "success";
+		case "running":
+			return "accent";
+		case "aborted":
+		case "interrupted":
+			return "warning";
+		default:
+			return "error";
+	}
+}
+
+async function showRunViewer(
+	ctx: ExtensionContext,
+	meta: SubagentRunMeta,
+	opts?: { follow?: boolean },
+): Promise<void> {
+	if (!ctx.hasUI) {
+		ctx.ui.notify(`Subagent run ${meta.runId} — log: ${meta.transcriptPath}`, "info");
+		return;
+	}
+	const live = activeRuns.get(meta.runId);
+	const sourceMeta = live ? live.meta : meta;
+	const staticEntries = live ? undefined : parseTranscript(meta.transcriptPath);
+	const getEntries = live ? () => live.entries : () => staticEntries ?? [];
+	const subscribe = live
+		? (listener: () => void) => {
+				live.listeners.add(listener);
+				return () => {
+					live.listeners.delete(listener);
+				};
+			}
+		: undefined;
+
+	await ctx.ui.custom<void>(
+		(tui, theme, keybindings, done) => {
+			let scrollTop = 0;
+			let follow = opts?.follow ?? (Boolean(live) && sourceMeta.status === "running");
+			let thinkingMode: ThinkingMode = "full";
+			let lastViewport = 12;
+			let closed = false;
+			let unsubscribe: (() => void) | undefined;
+			const close = () => {
+				if (closed) return;
+				closed = true;
+				unsubscribe?.();
+				done(undefined);
+			};
+			unsubscribe = subscribe?.(() => tui.requestRender());
+			const scrollBy = (delta: number) => {
+				follow = false;
+				scrollTop = Math.max(0, scrollTop + delta);
+				tui.requestRender();
+			};
+			return {
+				render(width: number): string[] {
+					const safeWidth = Math.max(20, width);
+					const header: string[] = [];
+					header.push(theme.fg("accent", theme.bold(`Subagents · ${sourceMeta.agent} · ${sourceMeta.runId}`)));
+					const running = sourceMeta.status === "running";
+					const statusLine =
+						`${theme.fg(statusColor(sourceMeta.status), formatRunStatus(sourceMeta.status))}${running ? " ●" : ""}` +
+						` · ${formatElapsed(runElapsedMs(sourceMeta))}` +
+						`${sourceMeta.timeoutMs > 0 ? ` / ${formatDuration(sourceMeta.timeoutMs)}` : " / no limit"}` +
+						`${sourceMeta.model ? ` · ${sourceMeta.model}` : ""}` +
+						`${sourceMeta.thinking ? ` · thinking: ${sourceMeta.thinking}` : ""}`;
+					for (const line of wrapTextWithAnsi(statusLine, safeWidth)) {
+						header.push(truncateToWidth(line, safeWidth));
+					}
+					header.push(truncateToWidth(theme.fg("mdHeading", `[${formatRunSummary(sourceMeta)}]`), safeWidth));
+					const taskText = sourceMeta.task.replace(/\s+/g, " ").trim();
+					const taskLines = wrapTextWithAnsi(`Task: ${taskText}`, Math.max(10, safeWidth - 2));
+					const shownTask = taskLines.slice(0, 2);
+					if (taskLines.length > 2 && shownTask.length > 0) {
+						shownTask[shownTask.length - 1] = `${shownTask[shownTask.length - 1]!.slice(0, Math.max(0, safeWidth - 5))} …`;
+					}
+					for (const line of shownTask) header.push(theme.fg("muted", line));
+					if (sourceMeta.error) {
+						const errLines = wrapTextWithAnsi(`error: ${sourceMeta.error}`, Math.max(10, safeWidth - 2)).slice(0, 2);
+						for (const line of errLines) header.push(theme.fg("error", truncateToWidth(line, safeWidth)));
+					}
+					header.push(theme.fg("dim", "─".repeat(safeWidth)));
+
+					const blocks = buildTranscriptBlocks(getEntries(), Math.max(10, safeWidth - 2), theme, thinkingMode);
+					const body: string[] = [];
+					blocks.forEach((block, idx) => {
+						if (idx > 0) body.push("");
+						for (const line of block) body.push(line);
+					});
+
+					const footer: string[] = [];
+					footer.push(theme.fg("dim", "─".repeat(safeWidth)));
+					footer.push(theme.fg("dim", truncateToWidth(`log: ${sourceMeta.transcriptPath}`, safeWidth)));
+
+					const maxTotal = Math.max(8, Math.floor(tui.terminal.rows * 0.94));
+					const viewportHeight = Math.max(3, maxTotal - header.length - footer.length - 1);
+					lastViewport = viewportHeight;
+					const maxScroll = Math.max(0, body.length - viewportHeight);
+					if (follow) scrollTop = maxScroll;
+					scrollTop = Math.max(0, Math.min(scrollTop, maxScroll));
+					const endLine = Math.min(body.length, scrollTop + viewportHeight);
+					const range = body.length > 0 ? `lines ${scrollTop + 1}-${endLine}/${body.length}` : "empty";
+					const help1 = "↑/↓ PgUp/PgDn scroll · g/G top/end · q/esc close";
+					const help2 = `t thinking: ${thinkingMode} · f follow: ${follow ? "on" : "off"} · ${range}`;
+					footer.push(theme.fg("dim", truncateToWidth(help1, safeWidth)));
+					footer.push(theme.fg("dim", truncateToWidth(help2, safeWidth)));
+
+					const out: string[] = [...header];
+					for (let i = 0; i < viewportHeight; i++) out.push(body[scrollTop + i] ?? "");
+					out.push(...footer);
+					return out.map((line) => truncateToWidth(line, safeWidth));
+				},
+				handleInput(data: string): void {
+					if (matchesKey(data, "escape") || data === "q" || keybindings.matches(data, "tui.select.cancel")) {
+						close();
+						return;
+					}
+					if (matchesKey(data, "up") || data === "k") {
+						scrollBy(-1);
+						return;
+					}
+					if (matchesKey(data, "down") || data === "j") {
+						scrollBy(1);
+						return;
+					}
+					if (matchesKey(data, "pageUp")) {
+						scrollBy(-Math.max(1, lastViewport - 1));
+						return;
+					}
+					if (matchesKey(data, "pageDown") || data === " ") {
+						scrollBy(Math.max(1, lastViewport - 1));
+						return;
+					}
+					if (matchesKey(data, "home") || data === "g") {
+						follow = false;
+						scrollTop = 0;
+						tui.requestRender();
+						return;
+					}
+					if (matchesKey(data, "end") || data === "G") {
+						scrollTop = Number.MAX_SAFE_INTEGER;
+						follow = Boolean(live) && sourceMeta.status === "running";
+						tui.requestRender();
+						return;
+					}
+					if (data === "t") {
+						thinkingMode = thinkingMode === "full" ? "collapsed" : thinkingMode === "collapsed" ? "hidden" : "full";
+						tui.requestRender();
+						return;
+					}
+					if (data === "f") {
+						follow = !follow;
+						if (follow) scrollTop = Number.MAX_SAFE_INTEGER;
+						tui.requestRender();
+					}
+				},
+				invalidate() {},
+			};
+		},
+		{ overlay: true, overlayOptions: { anchor: "center", width: "94%", maxHeight: "96%", margin: 1 } },
+	);
+}
+
 interface RunAgentOptions {
 	cwd: string;
 	parentModel: string | undefined;
 	parentThinkingLevel: ThinkingLevel | undefined;
 	signal: AbortSignal | undefined;
+	runId: string;
+	sessionKey: string;
+	sessionId?: string;
+	sessionFile?: string;
+	toolCallId?: string;
 	onProgress?: (progress: SubagentProgress) => void;
 }
 
@@ -314,7 +970,14 @@ async function runAgent(
 	agent: AgentConfig,
 	task: string,
 	opts: RunAgentOptions,
-): Promise<{ output: string; stats: SubagentStats; elapsedMs: number; usage: Usage }> {
+): Promise<{
+	output: string;
+	stats: SubagentStats;
+	elapsedMs: number;
+	usage: Usage;
+	runId: string;
+	transcriptPath: string;
+}> {
 	// Note: no --no-extensions, because provider packages (e.g. pi-ollama) are
 	// loaded as extensions and the child needs the model catalog to work.
 	const args: string[] = ["--mode", "json", "-p", "--no-session"];
@@ -358,7 +1021,60 @@ async function runAgent(
 	let progressTimer: ReturnType<typeof setInterval> | undefined;
 	let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
 
+	const sessionDir = path.join(RUNS_ROOT, opts.sessionKey);
+	const runDir = path.join(sessionDir, opts.runId);
+	const transcriptPath = path.join(runDir, "transcript.jsonl");
+	const meta: SubagentRunMeta = {
+		runId: opts.runId,
+		sessionKey: opts.sessionKey,
+		sessionId: opts.sessionId,
+		sessionFile: opts.sessionFile,
+		parentPid: process.pid,
+		agent: agent.name,
+		source: agent.source,
+		task,
+		cwd: opts.cwd,
+		toolCallId: opts.toolCallId,
+		startedAt,
+		status: "running",
+		timeoutMs: agent.timeoutMs,
+		model: agent.model ?? opts.parentModel,
+		thinking: thinkingLevel,
+		stats: { ...stats },
+		transcriptPath,
+	};
+	try {
+		fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
+		fs.writeFileSync(transcriptPath, "", { encoding: "utf-8", mode: 0o600 });
+		writeSessionInfo(sessionDir, opts.sessionKey, { sessionId: opts.sessionId, sessionFile: opts.sessionFile });
+	} catch {
+		/* persistence is best-effort */
+	}
+	const entries: RunEntry[] = [];
+	const live: LiveRun = { meta, entries, listeners: new Set() };
+	activeRuns.set(opts.runId, live);
+	writeMetaFile(meta);
+
+	// In-progress assistant message buffers (wire deltas are delta-only).
+	let currentAssistant: Extract<RunEntry, { kind: "assistant" }> | undefined;
+	let currentBlocks = new Map<number, { type: "text" | "thinking"; text: string }>();
+	const recomputeAssistant = () => {
+		if (!currentAssistant) return;
+		let text = "";
+		let thinking = "";
+		for (const [, block] of [...currentBlocks.entries()].sort((a, b) => a[0] - b[0])) {
+			if (block.type === "text") text += block.text;
+			else thinking += block.text;
+		}
+		currentAssistant.text = text;
+		currentAssistant.thinking = thinking;
+	};
+
 	const emitProgress = () => {
+		meta.stats = { ...stats };
+		if (stats.model) meta.model = stats.model;
+		if (stats.thinking) meta.thinking = stats.thinking;
+		notifyLive(live);
 		opts.onProgress?.({
 			status: liveStatus,
 			elapsedMs: Date.now() - startedAt,
@@ -367,7 +1083,30 @@ async function runAgent(
 			toolCalls: stats.toolCalls,
 			lastText,
 			stats: { ...stats },
+			runId: opts.runId,
+			liveTail: buildLiveTail(entries),
 		});
+	};
+
+	const finishMeta = (status: RunStatus, error?: string, code?: number) => {
+		if (meta.status !== "running") return;
+		meta.status = status;
+		meta.endedAt = Date.now();
+		if (error) meta.error = error;
+		if (code !== undefined) meta.exitCode = code;
+		meta.stats = { ...stats };
+		if (stats.model) meta.model = stats.model;
+		if (stats.thinking) meta.thinking = stats.thinking;
+		meta.output = lastText;
+		if (stderr.trim()) {
+			try {
+				fs.writeFileSync(path.join(runDir, "stderr.log"), stderr, { encoding: "utf-8", mode: 0o600 });
+			} catch {
+				/* ignore */
+			}
+		}
+		writeMetaFile(meta);
+		notifyLive(live);
 	};
 
 	const handleEvent = (line: string) => {
@@ -383,23 +1122,146 @@ async function runAgent(
 				if (event.message?.role === "assistant") {
 					liveStatus = "thinking";
 					stepStartedAt = Date.now();
+					currentBlocks = new Map();
+					currentAssistant = {
+						kind: "assistant",
+						ts: Date.now(),
+						text: "",
+						thinking: "",
+						streaming: true,
+					};
+					entries.push(currentAssistant);
+					notifyLive(live);
 					emitProgress();
 				}
 				break;
+			case "message_update": {
+				const ev = event.assistantMessageEvent;
+				if (!ev) break;
+				if (!currentAssistant) {
+					currentAssistant = {
+						kind: "assistant",
+						ts: Date.now(),
+						text: "",
+						thinking: "",
+						streaming: true,
+					};
+					entries.push(currentAssistant);
+					currentBlocks = new Map();
+				}
+				const index = typeof ev.contentIndex === "number" ? ev.contentIndex : 0;
+				if (
+					(ev.type === "text_delta" || ev.type === "text_start") &&
+					typeof ev.delta === "string"
+				) {
+					const prev = currentBlocks.get(index);
+					currentBlocks.set(index, {
+						type: "text",
+						text: (prev?.type === "text" ? prev.text : "") + ev.delta,
+					});
+					recomputeAssistant();
+					notifyLive(live);
+				} else if (
+					(ev.type === "thinking_delta" || ev.type === "thinking_start") &&
+					typeof ev.delta === "string"
+				) {
+					const prev = currentBlocks.get(index);
+					currentBlocks.set(index, {
+						type: "thinking",
+						text: (prev?.type === "thinking" ? prev.text : "") + ev.delta,
+					});
+					recomputeAssistant();
+					notifyLive(live);
+				} else if (ev.type === "text_end" && typeof ev.content === "string") {
+					currentBlocks.set(index, { type: "text", text: ev.content });
+					recomputeAssistant();
+					notifyLive(live);
+				} else if (ev.type === "thinking_end" && typeof ev.content === "string") {
+					currentBlocks.set(index, { type: "thinking", text: ev.content });
+					recomputeAssistant();
+					notifyLive(live);
+				}
+				break;
+			}
 			case "tool_execution_start":
 				if (typeof event.toolName === "string") {
 					liveStatus = "working";
 					lastTool = event.toolName;
 					stats.toolCalls++;
 					stepStartedAt = Date.now();
+					const toolId = String(event.toolCallId ?? `tool-${Date.now()}-${stats.toolCalls}`);
+					const argsSummary = summarizeArgs(event.args);
+					entries.push({
+						kind: "tool",
+						ts: Date.now(),
+						id: toolId,
+						name: event.toolName,
+						args: argsSummary,
+						status: "running",
+					});
+					appendTranscript(live, {
+						type: "tool_start",
+						ts: Date.now(),
+						id: toolId,
+						name: event.toolName,
+						args: argsSummary,
+					});
+					notifyLive(live);
 					emitProgress();
 				}
 				break;
-			case "tool_execution_end":
+			case "tool_execution_update":
+				// Partial tool output is not needed for the summary transcript.
+				break;
+			case "tool_execution_end": {
 				// Model resumes generating after the tool completes.
 				liveStatus = "thinking";
 				stepStartedAt = Date.now();
+				const toolId = String(event.toolCallId ?? "");
+				const ok = !event.isError;
+				let durationMs =
+					typeof event.durationMs === "number" ? event.durationMs : undefined;
+				const summary = summarizeToolResult(event.result, !ok);
+				let target: Extract<RunEntry, { kind: "tool" }> | undefined;
+				for (let i = entries.length - 1; i >= 0; i--) {
+					const candidate = entries[i]!;
+					if (candidate.kind === "tool" && (!toolId || candidate.id === toolId)) {
+						target = candidate;
+						break;
+					}
+				}
+				const name = typeof event.toolName === "string" ? event.toolName : target?.name ?? "tool";
+				if (target) {
+					if (durationMs === undefined) durationMs = Math.max(0, Date.now() - target.ts);
+					target.status = ok ? "ok" : "error";
+					target.durationMs = durationMs;
+					target.summary = summary;
+				} else {
+					target = {
+						kind: "tool",
+						ts: Date.now(),
+						id: toolId || `tool-${Date.now()}`,
+						name,
+						args: "",
+						status: ok ? "ok" : "error",
+						durationMs,
+						summary,
+					};
+					entries.push(target);
+				}
+				appendTranscript(live, {
+					type: "tool_end",
+					ts: Date.now(),
+					id: target.id,
+					name,
+					ok,
+					durationMs,
+					summary,
+				});
+				notifyLive(live);
+				emitProgress();
 				break;
+			}
 			case "message_end":
 				if (event.message?.role === "assistant") {
 					const msg = event.message;
@@ -420,14 +1282,47 @@ async function runAgent(
 					if (typeof msg.providerThinkingLevel === "string" && msg.providerThinkingLevel) {
 						stats.thinking = msg.providerThinkingLevel;
 					}
-					const text = (msg.content ?? [])
-						.filter((part: any) => part.type === "text")
-						.map((part: any) => part.text)
-						.join("");
-					if (text) {
-						lastText = text;
-						emitProgress();
+					let text = "";
+					let thinking = "";
+					for (const part of msg.content ?? []) {
+						if (part?.type === "text" && typeof part.text === "string") text += part.text;
+						else if (part?.type === "thinking" && typeof part.thinking === "string") thinking += part.thinking;
 					}
+					const errorMessage =
+						typeof msg.errorMessage === "string" && msg.errorMessage ? msg.errorMessage : undefined;
+					const hasContent = Boolean(text || thinking || errorMessage);
+					if (currentAssistant) {
+						currentAssistant.text = text;
+						currentAssistant.thinking = thinking;
+						currentAssistant.error = errorMessage;
+						currentAssistant.streaming = false;
+						if (!hasContent) {
+							const idx = entries.indexOf(currentAssistant);
+							if (idx >= 0) entries.splice(idx, 1);
+						}
+					} else if (hasContent) {
+						entries.push({
+							kind: "assistant",
+							ts: Date.now(),
+							text,
+							thinking,
+							error: errorMessage,
+						});
+					}
+					currentAssistant = undefined;
+					currentBlocks = new Map();
+					if (hasContent) {
+						appendTranscript(live, {
+							type: "assistant",
+							ts: Date.now(),
+							...(text ? { text } : {}),
+							...(thinking ? { thinking } : {}),
+							...(errorMessage ? { error: errorMessage } : {}),
+						});
+					}
+					if (text) lastText = text;
+					notifyLive(live);
+					emitProgress();
 				}
 				break;
 		}
@@ -439,6 +1334,7 @@ async function runAgent(
 			const proc = spawn(command, spawnArgs, {
 				cwd: opts.cwd,
 				shell: false,
+				env: { ...process.env, PI_SUBAGENT_CHILD: "1" },
 				stdio: ["ignore", "pipe", "pipe"],
 			});
 
@@ -463,7 +1359,10 @@ async function runAgent(
 				flushLine(buffer);
 				resolve(code ?? 0);
 			});
-			proc.on("error", () => resolve(1));
+			proc.on("error", (err) => {
+				stderr += err.message;
+				resolve(1);
+			});
 
 			if (opts.signal) {
 				const kill = () => {
@@ -492,12 +1391,20 @@ async function runAgent(
 		});
 
 		if (wasTimedOut) {
-			throw new Error(`Subagent "${agent.name}" timed out after ${formatDuration(agent.timeoutMs)}`);
+			const message = `Subagent "${agent.name}" timed out after ${formatDuration(agent.timeoutMs)}`;
+			finishMeta("timeout", message, exitCode);
+			throw new Error(message);
 		}
-		if (wasAborted) throw new Error("Subagent aborted");
+		if (wasAborted) {
+			finishMeta("aborted", "Subagent aborted", exitCode);
+			throw new Error("Subagent aborted");
+		}
 		if (exitCode !== 0) {
-			throw new Error(stderr.trim().slice(-4000) || `subagent process exited with code ${exitCode}`);
+			const message = stderr.trim().slice(-4000) || `subagent process exited with code ${exitCode}`;
+			finishMeta("error", message, exitCode);
+			throw new Error(message);
 		}
+		finishMeta("ok", undefined, exitCode);
 
 		return {
 			output: lastText || rawStdout.trim(),
@@ -517,10 +1424,18 @@ async function runAgent(
 					total: stats.cost,
 				},
 			},
+			runId: opts.runId,
+			transcriptPath,
 		};
+	} catch (err) {
+		if (meta.status === "running") {
+			finishMeta("error", err instanceof Error ? err.message : String(err));
+		}
+		throw err;
 	} finally {
 		if (progressTimer) clearInterval(progressTimer);
 		if (timeoutTimer) clearTimeout(timeoutTimer);
+		activeRuns.delete(opts.runId);
 		if (tmpPromptPath) {
 			try {
 				fs.unlinkSync(tmpPromptPath);
@@ -588,21 +1503,6 @@ const SubagentParams = Type.Object({
 	),
 });
 
-type AgentRun = {
-	name: string;
-	task: string;
-	output: string;
-	stats: SubagentStats;
-	elapsedMs: number;
-	model: string | undefined;
-	thinking: string | undefined;
-	timeoutMs: number;
-	timestamp: number;
-};
-
-const agentRunHistory: AgentRun[] = [];
-const MAX_HISTORY = 50;
-
 export default function (pi: ExtensionAPI) {
 	const startupAgents = discoverAgents(process.cwd());
 	const agentList = startupAgents.map((a) => a.name).join(", ") || "none";
@@ -622,7 +1522,7 @@ export default function (pi: ExtensionAPI) {
 		parameters: SubagentParams,
 		promptSnippet: "Delegate self-contained subtasks to specialized subagents (isolated context).",
 
-		async execute(_toolCallId, params, signal, onUpdate, ctx) {
+		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			const agents = discoverAgents(ctx.cwd);
 			const agent = agents.find((a) => a.name === params.agent);
 			if (!agent) {
@@ -648,6 +1548,12 @@ export default function (pi: ExtensionAPI) {
 				timeoutMs: effectiveTimeout,
 			};
 
+			const runId = makeRunId(agent.name);
+			const sessionKey = getSessionKey(ctx);
+			const sessionInfo = getSessionInfo(ctx);
+			const transcriptPath = path.join(RUNS_ROOT, sessionKey, runId, "transcript.jsonl");
+			pruneOtherSessions(sessionKey);
+
 			const startedAt = Date.now();
 			const contextTotal = resolveContextTotal(resolved, ctx);
 			const result = await runAgent(resolved, params.task, {
@@ -655,6 +1561,11 @@ export default function (pi: ExtensionAPI) {
 				parentModel: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
 				parentThinkingLevel: ctx.thinkingLevel,
 				signal,
+				runId,
+				sessionKey,
+				sessionId: sessionInfo.sessionId,
+				sessionFile: sessionInfo.sessionFile,
+				toolCallId,
 				onProgress: (progress) => {
 					const stepElapsed = formatElapsed(Date.now() - progress.stepStartedAt);
 					const text = `${agent.name} · ${statusLabel(progress.status)} [${stepElapsed}]${progress.lastTool ? `\nLast tool: ${progress.lastTool}` : ""}`;
@@ -664,6 +1575,8 @@ export default function (pi: ExtensionAPI) {
 							agent: agent.name,
 							source: agent.source,
 							task: params.task,
+							runId,
+							transcriptPath,
 							streaming: true,
 							status: progress.status,
 							startedAt,
@@ -671,12 +1584,16 @@ export default function (pi: ExtensionAPI) {
 							lastTool: progress.lastTool,
 							toolCalls: progress.toolCalls,
 							lastText: progress.lastText,
+							liveTail: progress.liveTail,
 							stats: progress.stats,
 							timeoutMs: resolved.timeoutMs,
 							contextTotal,
 						} satisfies SubagentDetails,
 					});
 				},
+			}).catch((err) => {
+				const message = err instanceof Error ? err.message : String(err);
+				throw new Error(`${message}\n[run ${runId}]`);
 			});
 
 			const timeBudget = resolved.timeoutMs > 0 ? formatDuration(resolved.timeoutMs) : "no limit";
@@ -684,25 +1601,10 @@ export default function (pi: ExtensionAPI) {
 			const ctxLabel = result.stats.contextUsed
 				? `ctx ${formatTokens(result.stats.contextUsed)}${contextTotal ? `/${formatTokens(contextTotal)}` : ""}`
 				: "";
-			const footer = `[${agent.name} · ${formatStats(result.stats)} · ${elapsed} / ${timeBudget}${ctxLabel ? ` · ${ctxLabel}` : ""}]`;
+			const footer = `[${agent.name} · ${formatStats(result.stats)} · ${elapsed} / ${timeBudget}${ctxLabel ? ` · ${ctxLabel}` : ""} · run ${result.runId}]`;
 			const text = result.output
 				? `${result.output}\n\n${footer}`
 				: `(subagent produced no output)\n\n${footer}`;
-
-			agentRunHistory.unshift({
-				name: agent.name,
-				task: params.task,
-				output: result.output || "",
-				stats: result.stats,
-				elapsedMs: Date.now() - startedAt,
-				model: result.stats.model,
-				thinking: result.stats.thinking,
-				timeoutMs: resolved.timeoutMs,
-				timestamp: Date.now(),
-			});
-			if (agentRunHistory.length > MAX_HISTORY) {
-				agentRunHistory.pop();
-			}
 
 			return {
 				content: [{ type: "text", text }],
@@ -710,13 +1612,15 @@ export default function (pi: ExtensionAPI) {
 					agent: agent.name,
 					source: agent.source,
 					task: params.task,
+					runId: result.runId,
+					transcriptPath: result.transcriptPath,
 					stats: result.stats,
 					footer,
 					timeoutMs: resolved.timeoutMs,
 					contextTotal,
 				} satisfies SubagentDetails,
 				usage: result.usage,
-			} satisfies AgentToolResult;
+			} satisfies AgentToolResult<SubagentDetails>;
 		},
 
 		renderCall(args, theme, _context) {
@@ -744,7 +1648,11 @@ export default function (pi: ExtensionAPI) {
 				if (status !== "working" && details.lastTool) {
 					text += `\n${theme.fg("muted", "Last tool: ")}${theme.fg("toolOutput", details.lastTool)}`;
 				}
-				if (details.lastText) {
+				if (expanded) {
+					if (details.liveTail) {
+						text += `\n${theme.fg("dim", "── recent activity ──")}\n${theme.fg("toolOutput", details.liveTail)}`;
+					}
+				} else if (details.lastText) {
 					const snippet = details.lastText.trim().split("\n").slice(-2).join(" ").trim();
 					if (snippet) {
 						const short = snippet.length > 160 ? `${snippet.slice(0, 160)}…` : snippet;
@@ -763,7 +1671,8 @@ export default function (pi: ExtensionAPI) {
 						details.stats.contextUsed > 0
 							? ` · ctx ${formatTokens(details.stats.contextUsed)}${details.contextTotal ? `/${formatTokens(details.contextTotal)}` : ""}`
 							: "";
-					text += `\n${theme.fg("mdHeading", `[${details.agent} · ${formatStats(details.stats)}${budget}${ctx}]`)}`;
+					const run = details.runId ? ` · run ${details.runId}` : "";
+					text += `\n${theme.fg("mdHeading", `[${details.agent} · ${formatStats(details.stats)}${budget}${ctx}${run}]`)}`;
 				}
 				return new Text(text, 0, 0);
 			}
@@ -796,7 +1705,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.registerCommand("agents", {
 		description: "List available subagents",
-		handler: (_args, ctx) => {
+		handler: async (_args, ctx) => {
 			const agents = discoverAgents(ctx.cwd);
 			if (agents.length === 0) {
 				ctx.ui.notify(`No subagents found. Add markdown files to ${userAgentsDir}/ or .pi/agents/.`, "info");
@@ -813,24 +1722,94 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerCommand("agents-status", {
-		description: "Show status of agents run in current session",
-		handler: (_args, ctx) => {
-			if (agentRunHistory.length === 0) {
-				ctx.ui.notify("No agents have been run in this session yet.", "info");
+	pi.registerCommand("subagents", {
+		description: "Inspect subagent runs: list | show [runId|last] | live [runId] | clear",
+		handler: async (args, ctx) => {
+			const sessionKey = getSessionKey(ctx);
+			const tokens = args.trim().split(/\s+/).filter(Boolean);
+			const sub = (tokens[0] ?? "list").toLowerCase();
+			const ref = tokens.slice(1).join(" ").trim() || undefined;
+
+			const openRun = async (meta: SubagentRunMeta, follow = false) => {
+				await showRunViewer(ctx, meta, { follow });
+			};
+
+			if (sub === "list" || sub === "ls") {
+				pruneOtherSessions(sessionKey);
+				const runs = getAllRuns(sessionKey);
+				if (runs.length === 0) {
+					ctx.ui.notify("No subagent runs in this session yet.", "info");
+					return;
+				}
+				if (!ctx.hasUI) {
+					ctx.ui.notify(runs.map((r) => runListLabel(r)).join("\n"), "info");
+					return;
+				}
+				const labels = runs.map((r) => runListLabel(r));
+				const choice = await ctx.ui.select("Subagent runs in this session:", labels);
+				if (!choice) return;
+				const idx = labels.indexOf(choice);
+				if (idx >= 0) await openRun(runs[idx]!);
 				return;
 			}
-			const lines = agentRunHistory.map((run, i) => {
-				const model = run.model ? ` | ${run.model}` : "";
-				const thinking = run.thinking ? ` | thinking: ${run.thinking}` : "";
-				const timeout = run.timeoutMs === 0 ? "none" : formatDuration(run.timeoutMs);
-				const ctxLabel = run.stats.contextUsed
-					? `ctx ${formatTokens(run.stats.contextUsed)}${run.stats.contextTotal ? `/${formatTokens(run.stats.contextTotal)}` : ""}`
-					: "";
-				const statsSummary = `${run.stats.turns} turn${run.stats.turns === 1 ? "" : "s"} · ${run.stats.toolCalls} tool${run.stats.toolCalls === 1 ? "" : "s"} · in ${formatTokens(run.stats.input)} · out ${formatTokens(run.stats.output)} · ${formatDuration(run.elapsedMs)}`;
-				return `${i + 1}. ${run.name} [${statsSummary}${model}${thinking} | ${formatDuration(run.elapsedMs)} · ${ctxLabel}]\n   Task: ${run.task.substring(0, 60)}${run.task.length > 60 ? "…" : ""}`;
-			});
-			ctx.ui.notify(`Agent Run History:\n${lines.join("\n")}`, "info");
+
+			if (sub === "show") {
+				const meta = resolveRun(sessionKey, ref);
+				if (!meta) {
+					ctx.ui.notify(
+						ref
+							? `No subagent run matching "${ref}" in this session.`
+							: "No subagent runs in this session yet.",
+						"info",
+					);
+					return;
+				}
+				await openRun(meta);
+				return;
+			}
+
+			if (sub === "live") {
+				const active = [...activeRuns.values()].filter((l) => l.meta.sessionKey === sessionKey);
+				let target: LiveRun | undefined;
+				if (ref) {
+					const wanted = ref.toLowerCase();
+					target =
+						active.find((l) => l.meta.runId === ref) ??
+						active.find((l) => l.meta.runId.toLowerCase().startsWith(wanted)) ??
+						active.find((l) => l.meta.agent.toLowerCase() === wanted);
+				} else if (active.length === 1) {
+					target = active[0];
+				} else if (active.length > 1 && ctx.hasUI) {
+					const labels = active.map(
+						(l) => `${l.meta.agent} · ${formatClock(l.meta.startedAt)} · ${l.meta.runId}`,
+					);
+					const choice = await ctx.ui.select("Active subagent runs:", labels);
+					if (choice) target = active[labels.indexOf(choice)];
+				}
+				if (!target) {
+					const msg =
+						active.length === 0
+							? "No subagent run is currently active in this session."
+							: `No active run matches "${ref ?? ""}". Active: ${active.map((l) => l.meta.runId).join(", ")}`;
+					ctx.ui.notify(msg, "info");
+					return;
+				}
+				await openRun(target.meta, true);
+				return;
+			}
+
+			if (sub === "clear" || sub === "prune") {
+				const removed = deleteFinishedRuns(sessionKey);
+				ctx.ui.notify(
+					removed > 0
+						? `Removed ${removed} finished subagent run log${removed === 1 ? "" : "s"}.`
+						: "No finished subagent logs to remove.",
+					"info",
+				);
+				return;
+			}
+
+			ctx.ui.notify("Usage: /subagents [list | show [runId|last] | live [runId] | clear]", "info");
 		},
 	});
 }

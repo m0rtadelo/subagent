@@ -78,13 +78,72 @@ Working: bash [1m 23s]
 - The footer shows running stats (turns, tool calls, tokens, cost, model) while the
   run is in progress and the final stats when it finishes — always visible, collapsed
   or expanded.
+- Expanding the card (`ctrl+o`) while the run is in progress replaces the last-line
+  snippet with the recent activity tail (thinking, text, and tool calls with their
+  status).
 - When the run finishes, the card shows the result (first lines when collapsed,
-  full markdown when expanded).
+  full markdown when expanded). The footer includes the run id; the same id and the
+  transcript path are carried in the tool result `details`.
+
+## Run logs and `/subagents`
+
+Every subagent run (including parallel and failed runs) is persisted in real time,
+scoped to the parent session:
+
+```
+~/.pi/agent/subagent-runs/<sessionKey>/
+  session.json                  owning pi process/session info
+  <runId>/
+    meta.json                   agent, task, cwd, runId, status, timestamps, stats, final output
+    transcript.jsonl            assistant thinking + text, tool call summaries and status
+    stderr.log                  child stderr (written when the run finishes)
+```
+
+- `runId` looks like `20261217-153045-builder-a1b2c3`; generated per run, so parallel
+  runs never collide.
+- Only summaries are logged for tools: tool name, argument summary (up to 240 chars),
+  ok/error status, duration, and — for errors only — a short error summary. Full tool
+  outputs are never stored. Thinking blocks and assistant text are stored in full.
+- Everything is written with `0700` directories and `0600` files. Logs survive
+  `/reload` and session resume. Other sessions' logs are pruned automatically once
+  their owning pi process is gone, so only the current session's history accumulates.
+- `/subagents clear` deletes finished run logs of the current session (active runs are
+  kept).
+
+### Commands
+
+- `/subagents` or `/subagents list` — list runs of the current session (live and
+  completed) and open the selected one in the viewer.
+- `/subagents show [runId|last]` — open a transcript (newest run by default; accepts
+  an id, unique prefix, or substring; `last` also works).
+- `/subagents live [runId]` — follow an active run; with no id it picks the only
+  active run, or lets you choose if several are running in parallel.
+- `/subagents clear` — remove finished run logs for this session.
+
+### Viewer
+
+The viewer is a scrollable overlay showing the run header (status, elapsed/timeout,
+model, thinking level, stats, task), then the transcript: assistant thinking blocks
+(dimmed), assistant text, and tool calls with argument summary and ok/error status.
+
+| Key | Action |
+| --- | --- |
+| `↑`/`↓` or `k`/`j` | Scroll one line |
+| `PgUp`/`PgDn` or space | Scroll one page |
+| `g` / `G` or Home/End | Jump to top / bottom |
+| `t` | Cycle thinking display: full → collapsed (4 lines) → hidden |
+| `f` | Toggle follow mode (live runs auto-scroll to the newest output) |
+| `q` / Esc | Close |
+
+Scrolling up in a live run turns follow mode off; press `f` or `G` to resume
+following. When the run finishes, the viewer refreshes in place with the final
+status and output.
 
 ## Usage
 
 - The model calls the tool itself: `{ "agent": "explorer", "task": "..." }`
 - `/agents` lists the available agents.
+- `/subagents` inspects past and live subagent runs (see above).
 - To steer it, just ask: "use explorer to find all TODO comments in this repo".
 
 ## Adding agents
