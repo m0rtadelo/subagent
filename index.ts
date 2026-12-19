@@ -27,7 +27,6 @@
  */
 
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -43,62 +42,36 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Markdown, matchesKey, Text, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import {
+	emptyStats,
+	formatClock,
+	formatDuration,
+	formatElapsed,
+	formatStats,
+	formatTokens,
+	loadAgentsFromDir,
+	loadRunsFromDisk as loadRunsFromDiskIn,
+	deleteFinishedRuns as deleteFinishedRunsIn,
+	pruneOtherSessions as pruneOtherSessionsIn,
+	makeRunId,
+	pickRun,
+	parseTranscript,
+	resolveAgentOverrides,
+	runElapsedMs,
+	safeSessionKey,
+	summarizeArgs,
+	summarizeToolResult,
+	type AgentConfig,
+	type RunEntry,
+	type RunStatus,
+	type SubagentRunMeta,
+	type SubagentStats,
+	type TranscriptRecord,
+} from "./core";
 
 // ---------------------------------------------------------------------------
 // Agent discovery
 // ---------------------------------------------------------------------------
-
-interface AgentConfig {
-	name: string;
-	description: string;
-	tools: string[] | undefined;
-	model: string | undefined;
-	thinking: ThinkingLevel | undefined;
-	/** Resolved wall-clock limit in ms; 0 means no timeout. */
-	timeoutMs: number;
-	systemPrompt: string;
-	source: "user" | "project";
-}
-
-type AgentFrontmatter = {
-	name?: unknown;
-	description?: unknown;
-	tools?: unknown;
-	model?: unknown;
-	thinking?: unknown;
-	timeout?: unknown;
-};
-
-const THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-
-/** Accepts a valid thinking level string; returns undefined otherwise. */
-function parseThinkingLevel(value: unknown): ThinkingLevel | undefined {
-	if (typeof value !== "string") return undefined;
-	const normalized = value.trim().toLowerCase();
-	return (THINKING_LEVELS as readonly string[]).includes(normalized)
-		? (normalized as ThinkingLevel)
-		: undefined;
-}
-
-const DEFAULT_SUBAGENT_TIMEOUT_MS = 30 * 60 * 1000;
-
-/**
- * Accepts `timeout: 30m`, `timeout: 90s`, `timeout: 1h30m`, raw seconds (`1800`),
- * or `timeout: off`/`0` to disable. Returns milliseconds (0 = no timeout).
- * Invalid values return undefined so the caller applies the default.
- */
-function parseTimeoutMs(value: unknown): number | undefined {
-	if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value * 1000;
-	if (typeof value !== "string") return undefined;
-	const s = value.trim().toLowerCase();
-	if (!s) return undefined;
-	if (s === "off" || s === "none") return 0;
-	if (/^\d+(\.\d+)?$/.test(s)) return Math.round(Number(s) * 1000);
-	const m = s.match(/^(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s)?$/);
-	if (!m || (!m[1] && !m[2] && !m[3])) return undefined;
-	const seconds = Number(m[1] ?? 0) * 3600 + Number(m[2] ?? 0) * 60 + Number(m[3] ?? 0);
-	return Math.round(seconds * 1000);
-}
 
 // ---------------------------------------------------------------------------
 // Live progress
@@ -143,72 +116,8 @@ interface SubagentDetails {
 	contextTotal?: number;
 }
 
-/** 45s · 3m 12s · 1h 04m */
-function formatElapsed(ms: number): string {
-	const s = Math.max(0, Math.floor(ms / 1000));
-	const h = Math.floor(s / 3600);
-	const m = Math.floor((s % 3600) / 60);
-	const rem = s % 60;
-	if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m`;
-	if (m > 0) return rem > 0 ? `${m}m ${rem}s` : `${m}m`;
-	return `${rem}s`;
-}
-
 function statusLabel(status: SubagentStatus): string {
 	return status === "working" ? "Working" : status === "thinking" ? "Thinking" : "Starting…";
-}
-
-/** Accepts `tools: read, bash` (string) or `tools: [read, bash]` (array). */
-function parseToolList(value: unknown): string[] | undefined {
-	const raw = Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : [];
-	const tools = raw
-		.filter((t): t is string => typeof t === "string")
-		.map((t) => t.trim())
-		.filter(Boolean);
-	return tools.length > 0 ? tools : undefined;
-}
-
-function loadAgentsFromDir(dir: string, source: AgentConfig["source"]): AgentConfig[] {
-	let entries: fs.Dirent[];
-	try {
-		entries = fs.readdirSync(dir, { withFileTypes: true });
-	} catch {
-		return [];
-	}
-
-	const agents: AgentConfig[] = [];
-	for (const entry of entries) {
-		if (!entry.name.endsWith(".md")) continue;
-		if (!entry.isFile() && !entry.isSymbolicLink()) continue;
-
-		const filePath = path.join(dir, entry.name);
-		let content: string;
-		try {
-			content = fs.readFileSync(filePath, "utf-8");
-		} catch {
-			continue;
-		}
-
-		const { frontmatter, body } = parseFrontmatter<AgentFrontmatter>(content);
-		const name = typeof frontmatter.name === "string" ? frontmatter.name.trim() : "";
-		if (!name) continue;
-
-		const bodyText = body.trim();
-		agents.push({
-			name,
-			description:
-				typeof frontmatter.description === "string" && frontmatter.description.trim()
-					? frontmatter.description.trim()
-					: bodyText.split(/\r?\n/)[0] || name,
-			tools: parseToolList(frontmatter.tools),
-			model: typeof frontmatter.model === "string" ? frontmatter.model.trim() || undefined : undefined,
-			thinking: parseThinkingLevel(frontmatter.thinking),
-			timeoutMs: parseTimeoutMs(frontmatter.timeout) ?? DEFAULT_SUBAGENT_TIMEOUT_MS,
-			systemPrompt: bodyText,
-			source,
-		});
-	}
-	return agents;
 }
 
 function findProjectAgentsDir(cwd: string): string | null {
@@ -227,9 +136,9 @@ function findProjectAgentsDir(cwd: string): string | null {
 }
 
 function discoverAgents(cwd: string): AgentConfig[] {
-	const agents = loadAgentsFromDir(path.join(getAgentDir(), "agents"), "user");
+	const agents = loadAgentsFromDir(path.join(getAgentDir(), "agents"), "user", parseFrontmatter);
 	const projectDir = findProjectAgentsDir(cwd);
-	if (projectDir) agents.push(...loadAgentsFromDir(projectDir, "project"));
+	if (projectDir) agents.push(...loadAgentsFromDir(projectDir, "project", parseFrontmatter));
 	return agents;
 }
 
@@ -345,66 +254,6 @@ function scaffoldDefaultAgents(): void {
 // Subprocess execution
 // ---------------------------------------------------------------------------
 
-interface SubagentStats {
-	turns: number;
-	toolCalls: number;
-	input: number;
-	output: number;
-	cacheRead: number;
-	cacheWrite: number;
-	cost: number;
-	/** Prompt + completion tokens of the latest turn: current context size. */
-	contextUsed: number;
-	model: string | undefined;
-	/** Thinking level in effect (requested; overridden by the provider-reported level when observed). */
-	thinking: string | undefined;
-	contextTotal?: number;
-}
-
-function emptyStats(): SubagentStats {
-	return {
-		turns: 0,
-		toolCalls: 0,
-		input: 0,
-		output: 0,
-		cacheRead: 0,
-		cacheWrite: 0,
-		cost: 0,
-		contextUsed: 0,
-		model: undefined,
-		thinking: undefined,
-	};
-}
-
-function formatTokens(count: number): string {
-	if (count < 1000) return String(count);
-	if (count < 1_000_000) return `${(count / 1000).toFixed(1).replace(/\.0$/, "")}k`;
-	return `${(count / 1_000_000).toFixed(1)}M`;
-}
-
-/** 90s, 30m, 1h 30m */
-function formatDuration(ms: number): string {
-	const totalSecs = Math.max(0, Math.round(ms / 1000));
-	const h = Math.floor(totalSecs / 3600);
-	const m = Math.floor((totalSecs % 3600) / 60);
-	const s = totalSecs % 60;
-	if (h > 0) return m > 0 ? `${h}h ${m}m` : `${h}h`;
-	if (m > 0) return s > 0 ? `${m}m ${s}s` : `${m}m`;
-	return `${s}s`;
-}
-
-function formatStats(stats: SubagentStats): string {
-	const parts = [`${stats.turns} turn${stats.turns === 1 ? "" : "s"}`];
-	if (stats.toolCalls > 0) parts.push(`${stats.toolCalls} tool${stats.toolCalls === 1 ? "" : "s"}`);
-	if (stats.input) parts.push(`in ${formatTokens(stats.input)}`);
-	if (stats.output) parts.push(`out ${formatTokens(stats.output)}`);
-	if (stats.cost > 0) parts.push(`$${stats.cost.toFixed(4)}`);
-	if (stats.model) parts.push(stats.model);
-	if (stats.thinking) parts.push(`thinking: ${stats.thinking}`);
-	return parts.join(" · ");
-}
-
-/** Spawn the current pi entrypoint (works for node, bun, and global installs). */
 function getPiInvocation(args: string[]): { command: string; args: string[] } {
 	const script = process.argv[1];
 	if (script && !script.startsWith("/$bunfs/root/") && fs.existsSync(script)) {
@@ -423,50 +272,6 @@ function getPiInvocation(args: string[]): { command: string; args: string[] } {
 
 const RUNS_ROOT = path.join(getAgentDir(), "subagent-runs");
 
-type RunStatus = "running" | "ok" | "error" | "timeout" | "aborted" | "interrupted";
-
-interface SubagentRunMeta {
-	runId: string;
-	sessionKey: string;
-	sessionId?: string;
-	sessionFile?: string;
-	parentPid: number;
-	agent: string;
-	source: "user" | "project";
-	task: string;
-	cwd: string;
-	toolCallId?: string;
-	startedAt: number;
-	endedAt?: number;
-	status: RunStatus;
-	error?: string;
-	exitCode?: number;
-	timeoutMs: number;
-	model?: string;
-	thinking?: string;
-	stats: SubagentStats;
-	output?: string;
-	transcriptPath: string;
-}
-
-type RunEntry =
-	| { kind: "assistant"; ts: number; text: string; thinking: string; streaming?: boolean; error?: string }
-	| {
-			kind: "tool";
-			ts: number;
-			id: string;
-			name: string;
-			args: string;
-			status: "running" | "ok" | "error";
-			durationMs?: number;
-			summary?: string;
-	  };
-
-type TranscriptRecord =
-	| { type: "assistant"; ts: number; text?: string; thinking?: string; error?: string }
-	| { type: "tool_start"; ts: number; id: string; name: string; args: string }
-	| { type: "tool_end"; ts: number; id: string; name: string; ok: boolean; durationMs?: number; summary?: string };
-
 interface LiveRun {
 	meta: SubagentRunMeta;
 	entries: RunEntry[];
@@ -474,10 +279,6 @@ interface LiveRun {
 }
 
 const activeRuns = new Map<string, LiveRun>();
-
-function safeSessionKey(raw: string): string {
-	return raw.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || "session";
-}
 
 /** Stable directory key for the parent session that owns a run. */
 function getSessionKey(ctx: ExtensionContext | any): string {
@@ -504,35 +305,6 @@ function getSessionInfo(ctx: ExtensionContext | any): { sessionId?: string; sess
 		};
 	} catch {
 		return {};
-	}
-}
-
-function summarizeArgs(args: unknown): string {
-	let text: string;
-	try {
-		text = typeof args === "string" ? args : JSON.stringify(args ?? {});
-	} catch {
-		text = String(args);
-	}
-	text = text.replace(/\s+/g, " ").trim();
-	return text.length > 240 ? `${text.slice(0, 239)}…` : text;
-}
-
-function summarizeToolResult(result: unknown, isError: boolean): string {
-	if (!isError) return "";
-	try {
-		const content = (result as any)?.content;
-		const text = Array.isArray(content)
-			? content
-					.filter((c: any) => c?.type === "text" && typeof c.text === "string")
-					.map((c: any) => c.text)
-					.join(" ")
-			: "";
-		const clean = text.replace(/\s+/g, " ").trim();
-		if (!clean) return "error";
-		return clean.length > 300 ? `${clean.slice(0, 299)}…` : clean;
-	} catch {
-		return "error";
 	}
 }
 
@@ -586,141 +358,9 @@ function writeSessionInfo(sessionDir: string, sessionKey: string, info: { sessio
 	}
 }
 
-function isPidAlive(pid: number): boolean {
-	if (!Number.isInteger(pid) || pid <= 0) return false;
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (err: any) {
-		return err?.code === "EPERM";
-	}
-}
-
-/** Keep run logs only for the current session; prune other sessions whose owner process is gone. */
-function pruneOtherSessions(currentKey: string): void {
-	let entries: fs.Dirent[];
-	try {
-		entries = fs.readdirSync(RUNS_ROOT, { withFileTypes: true });
-	} catch {
-		return;
-	}
-	for (const entry of entries) {
-		if (!entry.isDirectory() || entry.name === currentKey) continue;
-		const dir = path.join(RUNS_ROOT, entry.name);
-		let ownerPid: number | undefined;
-		try {
-			const info = JSON.parse(fs.readFileSync(path.join(dir, "session.json"), "utf-8"));
-			if (typeof info?.pid === "number") ownerPid = info.pid;
-		} catch {
-			/* fall through to scanning run metas */
-		}
-		if (ownerPid === undefined) {
-			try {
-				for (const name of fs.readdirSync(dir)) {
-					const metaPath = path.join(dir, name, "meta.json");
-					try {
-						const meta = JSON.parse(fs.readFileSync(metaPath, "utf-8"));
-						if (typeof meta?.parentPid === "number") {
-							ownerPid = meta.parentPid;
-							break;
-						}
-					} catch {
-						/* ignore */
-					}
-				}
-			} catch {
-				/* ignore */
-			}
-		}
-		if (ownerPid !== undefined && isPidAlive(ownerPid)) continue;
-		try {
-			fs.rmSync(dir, { recursive: true, force: true });
-		} catch {
-			/* ignore */
-		}
-	}
-}
-
-function parseTranscript(transcriptPath: string): RunEntry[] {
-	let content: string;
-	try {
-		content = fs.readFileSync(transcriptPath, "utf-8");
-	} catch {
-		return [];
-	}
-	const entries: RunEntry[] = [];
-	for (const line of content.split("\n")) {
-		if (!line.trim()) continue;
-		let rec: TranscriptRecord;
-		try {
-			rec = JSON.parse(line);
-		} catch {
-			continue;
-		}
-		if (rec.type === "assistant") {
-			entries.push({
-				kind: "assistant",
-				ts: rec.ts,
-				text: rec.text ?? "",
-				thinking: rec.thinking ?? "",
-				error: rec.error,
-			});
-		} else if (rec.type === "tool_start") {
-			entries.push({
-				kind: "tool",
-				ts: rec.ts,
-				id: rec.id,
-				name: rec.name,
-				args: rec.args,
-				status: "running",
-			});
-		} else if (rec.type === "tool_end") {
-			let target: Extract<RunEntry, { kind: "tool" }> | undefined;
-			for (let i = entries.length - 1; i >= 0; i--) {
-				const candidate = entries[i]!;
-				if (candidate.kind === "tool" && candidate.id === rec.id) {
-					target = candidate;
-					break;
-				}
-			}
-			if (target) {
-				target.status = rec.ok ? "ok" : "error";
-				target.durationMs = rec.durationMs;
-				target.summary = rec.summary;
-			}
-		}
-	}
-	return entries;
-}
-
-function loadRunsFromDisk(sessionKey: string): SubagentRunMeta[] {
-	const sessionDir = path.join(RUNS_ROOT, sessionKey);
-	let entries: fs.Dirent[];
-	try {
-		entries = fs.readdirSync(sessionDir, { withFileTypes: true });
-	} catch {
-		return [];
-	}
-	const runs: SubagentRunMeta[] = [];
-	for (const entry of entries) {
-		if (!entry.isDirectory()) continue;
-		try {
-			const meta = JSON.parse(
-				fs.readFileSync(path.join(sessionDir, entry.name, "meta.json"), "utf-8"),
-			) as SubagentRunMeta;
-			if (!meta || typeof meta.runId !== "string") continue;
-			if (meta.status === "running" && !activeRuns.has(meta.runId)) meta.status = "interrupted";
-			runs.push(meta);
-		} catch {
-			/* ignore incomplete runs */
-		}
-	}
-	return runs;
-}
-
 function getAllRuns(sessionKey: string): SubagentRunMeta[] {
 	const byId = new Map<string, SubagentRunMeta>();
-	for (const meta of loadRunsFromDisk(sessionKey)) byId.set(meta.runId, meta);
+	for (const meta of loadRunsFromDiskIn(RUNS_ROOT, sessionKey, (id) => activeRuns.has(id))) byId.set(meta.runId, meta);
 	for (const live of activeRuns.values()) {
 		if (live.meta.sessionKey === sessionKey) byId.set(live.meta.runId, live.meta);
 	}
@@ -728,36 +368,15 @@ function getAllRuns(sessionKey: string): SubagentRunMeta[] {
 }
 
 function resolveRun(sessionKey: string, ref: string | undefined): SubagentRunMeta | undefined {
-	const runs = getAllRuns(sessionKey);
-	const wanted = (ref ?? "").trim();
-	if (!wanted || wanted.toLowerCase() === "last") return runs[0];
-	const exact = runs.find((r) => r.runId === wanted);
-	if (exact) return exact;
-	const prefixed = runs.filter((r) => r.runId.startsWith(wanted));
-	if (prefixed.length > 0) return prefixed[0];
-	return runs.find((r) => r.runId.includes(wanted));
+	return pickRun(getAllRuns(sessionKey), ref);
+}
+
+function pruneOtherSessions(currentKey: string): void {
+	pruneOtherSessionsIn(RUNS_ROOT, currentKey);
 }
 
 function deleteFinishedRuns(sessionKey: string): number {
-	const sessionDir = path.join(RUNS_ROOT, sessionKey);
-	let entries: fs.Dirent[];
-	try {
-		entries = fs.readdirSync(sessionDir, { withFileTypes: true });
-	} catch {
-		return 0;
-	}
-	let removed = 0;
-	for (const entry of entries) {
-		if (!entry.isDirectory()) continue;
-		if (activeRuns.has(entry.name)) continue;
-		try {
-			fs.rmSync(path.join(sessionDir, entry.name), { recursive: true, force: true });
-			removed++;
-		} catch {
-			/* ignore */
-		}
-	}
-	return removed;
+	return deleteFinishedRunsIn(RUNS_ROOT, sessionKey, (id) => activeRuns.has(id));
 }
 
 function formatRunStatus(status: RunStatus): string {
@@ -777,11 +396,6 @@ function formatRunStatus(status: RunStatus): string {
 	}
 }
 
-function runElapsedMs(meta: SubagentRunMeta): number {
-	return Math.max(0, (meta.endedAt ?? Date.now()) - meta.startedAt);
-}
-
-/** Recent plain-text tail of a live transcript (for the expanded partial card). */
 function buildLiveTail(entries: RunEntry[], maxLines = 16): string {
 	const lines: string[] = [];
 	for (const entry of entries) {
@@ -801,19 +415,6 @@ function buildLiveTail(entries: RunEntry[], maxLines = 16): string {
 		}
 	}
 	return lines.slice(-maxLines).join("\n");
-}
-
-function makeRunId(agentName: string): string {
-	const now = new Date();
-	const pad = (n: number) => String(n).padStart(2, "0");
-	const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-	const safeAgent = agentName.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 24) || "agent";
-	return `${stamp}-${safeAgent}-${randomBytes(3).toString("hex")}`;
-}
-
-function formatClock(ts: number): string {
-	const d = new Date(ts);
-	return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
 function formatRunSummary(meta: SubagentRunMeta): string {
@@ -1642,20 +1243,7 @@ export default function (pi: ExtensionAPI) {
 			// Per-run overrides: a value provided in the tool call wins over the
 			// agent's .md frontmatter. Omitted fields fall back to the frontmatter
 			// value, and then to pi's current settings (handled inside runAgent).
-			const effectiveModel = params.model?.trim() || agent.model;
-			const effectiveThinking =
-				params.thinking?.trim() ? (parseThinkingLevel(params.thinking) ?? agent.thinking) : agent.thinking;
-			const effectiveTools =
-				params.tools?.trim() ? (parseToolList(params.tools) ?? agent.tools) : agent.tools;
-			const effectiveTimeout =
-				params.timeout?.trim() ? (parseTimeoutMs(params.timeout) ?? agent.timeoutMs) : agent.timeoutMs;
-			const resolved: AgentConfig = {
-				...agent,
-				model: effectiveModel,
-				thinking: effectiveThinking,
-				tools: effectiveTools,
-				timeoutMs: effectiveTimeout,
-			};
+			const resolved: AgentConfig = resolveAgentOverrides(agent, params);
 
 			const runId = makeRunId(agent.name);
 			const sessionKey = getSessionKey(ctx);

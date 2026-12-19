@@ -18,6 +18,13 @@
 		"url": "https://github.com/m0rtadelo/subagent/issues"
 	},
 	"homepage": "https://github.com/m0rtadelo/subagent#readme",
+	"scripts": {
+		"test": "tsx --test test/*.test.ts"
+	},
+	"devDependencies": {
+		"@types/node": "^20.19.39",
+		"tsx": "^4.15.0"
+	},
 	"pi": {
 		"extensions": [
 			"./index.ts"
