@@ -148,6 +148,13 @@ status and output.
 
 ## Adding agents
 
+On first run, if `~/.pi/agent/agents/` has no agent definitions, the extension
+writes three generic defaults there (`builder.md`, `explorer.md`, `reviewer.md`)
+so the tool is usable out of the box. Tweak, replace or remove them freely:
+removed agents are never re-created (a `.scaffolded` marker tracks that you
+already have your own set); deleting the whole directory resets the scaffold.
+Existing installs keep their agents untouched.
+
 Create `~/.pi/agent/agents/my-agent.md`:
 
 ```markdown
