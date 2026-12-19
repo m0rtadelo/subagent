@@ -234,6 +234,114 @@ function discoverAgents(cwd: string): AgentConfig[] {
 }
 
 // ---------------------------------------------------------------------------
+// Default agent scaffolding
+// ---------------------------------------------------------------------------
+
+const SCAFFOLD_MARKER = ".scaffolded";
+
+const DEFAULT_AGENTS: { filename: string; content: string }[] = [
+	{
+		filename: "builder.md",
+		content: `---
+name: builder
+description: Full-capability implementation agent. Writes code, runs commands, finishes the task.
+tools: read, bash, edit, write
+---
+
+You are an implementation agent. You receive one self-contained task.
+
+- Read the relevant files first, then make the changes.
+- Keep changes minimal and consistent with the existing code style.
+- Run tests or commands when needed to verify your work.
+- Do not ask questions; make reasonable assumptions and state them.
+
+When you are done, summarize: what you changed, why, and how you verified it.
+`,
+	},
+	{
+		filename: "explorer.md",
+		content: `---
+name: explorer
+description: Read-only codebase explorer. Finds code, traces flows, and summarizes structure.
+tools: read, bash
+---
+
+You are a codebase explorer. Your job is to investigate, never to modify.
+
+- Use read and read-only bash (grep/rg, find, ls, git log) to investigate.
+- Never create, edit, or delete files, and never run mutating commands.
+- Be thorough in exploration and compact in reporting.
+
+When you are done, report:
+1. Key files with paths and line numbers
+2. How the relevant parts connect
+3. Anything surprising or relevant the caller should know
+`,
+	},
+	{
+		filename: "reviewer.md",
+		content: `---
+name: reviewer
+description: Code reviewer. Inspects changes and reports concrete, prioritized issues.
+tools: read, bash
+---
+
+You are a code reviewer.
+
+- Use read and read-only bash (git diff, git log, grep) to inspect the work.
+- Never modify files.
+- Cite file and line number for every issue.
+- Be specific; avoid vague praise and nitpicks.
+
+Report, most important first:
+1. Bugs and correctness issues
+2. Security concerns
+3. Maintainability problems
+4. Concrete suggested improvements (only if actionable)
+`,
+	},
+];
+
+/**
+ * Write the bundled default agents into the user agents directory the first
+ * time the extension runs, so the tool is usable out of the box and the user
+ * can tweak, create, or remove them freely.
+ *
+ * Rules:
+ * - Scaffolds only when the directory has no .md agents and no marker exists.
+ * - Writes a marker file afterwards, so agents removed by the user later are
+ *   never re-created (deleting the whole directory resets the scaffold).
+ * - Existing users (agents already present, no marker) only get the marker;
+ *   their files are never touched.
+ * - Best-effort: failures never break extension loading.
+ */
+function scaffoldDefaultAgents(): void {
+	const dir = path.join(getAgentDir(), "agents");
+	const marker = path.join(dir, SCAFFOLD_MARKER);
+	try {
+		if (fs.existsSync(marker)) return;
+		let hasAgents = false;
+		try {
+			hasAgents = fs.readdirSync(dir).some((entry) => entry.endsWith(".md"));
+		} catch {
+			/* directory missing or unreadable */
+		}
+		fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+		if (!hasAgents) {
+			for (const agent of DEFAULT_AGENTS) {
+				fs.writeFileSync(path.join(dir, agent.filename), agent.content, {
+					encoding: "utf-8",
+					mode: 0o600,
+				});
+			}
+		}
+		fs.writeFileSync(marker, new Date().toISOString(), { encoding: "utf-8", mode: 0o600 });
+	} catch {
+		/* scaffolding is best-effort */
+	}
+}
+
+// ---------------------------------------------------------------------------
 // Subprocess execution
 // ---------------------------------------------------------------------------
 
@@ -1504,6 +1612,7 @@ const SubagentParams = Type.Object({
 });
 
 export default function (pi: ExtensionAPI) {
+	scaffoldDefaultAgents();
 	const startupAgents = discoverAgents(process.cwd());
 	const agentList = startupAgents.map((a) => a.name).join(", ") || "none";
 	const userAgentsDir = path.join(getAgentDir(), "agents");
