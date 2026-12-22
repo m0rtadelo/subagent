@@ -730,6 +730,9 @@ async function runAgent(
 	let stepStartedAt = startedAt;
 	let progressTimer: ReturnType<typeof setInterval> | undefined;
 	let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+	// Keep the abort handler reference so it can be detached when the run ends;
+	// otherwise it stays attached to the (possibly long-lived) parent signal.
+	let abortListener: (() => void) | undefined;
 
 	const sessionDir = path.join(RUNS_ROOT, opts.sessionKey);
 	const runDir = path.join(sessionDir, opts.runId);
@@ -1095,7 +1098,10 @@ async function runAgent(
 					stopProcess();
 				};
 				if (opts.signal.aborted) kill();
-				else opts.signal.addEventListener("abort", kill, { once: true });
+				else {
+					abortListener = kill;
+					opts.signal.addEventListener("abort", kill, { once: true });
+				}
 			}
 
 			if (agent.timeoutMs > 0) {
@@ -1154,6 +1160,9 @@ async function runAgent(
 	} finally {
 		if (progressTimer) clearInterval(progressTimer);
 		if (timeoutTimer) clearTimeout(timeoutTimer);
+		if (abortListener && opts.signal) {
+			opts.signal.removeEventListener("abort", abortListener);
+		}
 		activeRuns.delete(opts.runId);
 		if (tmpPromptPath) {
 			try {
