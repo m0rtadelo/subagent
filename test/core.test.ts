@@ -23,6 +23,7 @@ import {
 	safeSessionKey,
 	summarizeArgs,
 	summarizeToolResult,
+	terminateWithEscalation,
 	type AgentConfig,
 	type FrontmatterParser,
 	type SubagentRunMeta,
@@ -340,6 +341,36 @@ describe("formatting helpers", () => {
 		const stats = { ...emptyStats(), turns: 2, toolCalls: 1, input: 1500, output: 800, model: "ollama/x", thinking: "high" };
 		assert.equal(formatStats(stats), "2 turns · 1 tool · in 1.5k · out 800 · ollama/x · thinking: high");
 		assert.equal(formatStats(emptyStats()), "0 turns");
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Process control
+// ---------------------------------------------------------------------------
+
+describe("terminateWithEscalation", () => {
+	it("sends SIGTERM, then SIGKILL while the process is still alive", async () => {
+		const signals: string[] = [];
+		let alive = true; // the child ignores SIGTERM and keeps running
+		terminateWithEscalation((s) => { signals.push(s); }, () => alive, 20);
+		assert.deepEqual(signals, ["SIGTERM"]);
+		await new Promise((r) => setTimeout(r, 100));
+		assert.deepEqual(signals, ["SIGTERM", "SIGKILL"]);
+	});
+
+	it("does not escalate to SIGKILL once the process has exited", async () => {
+		const signals: string[] = [];
+		let alive = true;
+		terminateWithEscalation(
+			(s) => {
+				signals.push(s);
+				if (s === "SIGTERM") alive = false; // the child exits on SIGTERM
+			},
+			() => alive,
+			20,
+		);
+		await new Promise((r) => setTimeout(r, 100));
+		assert.deepEqual(signals, ["SIGTERM"]);
 	});
 });
 

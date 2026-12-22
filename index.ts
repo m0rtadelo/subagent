@@ -61,6 +61,7 @@ import {
 	safeSessionKey,
 	summarizeArgs,
 	summarizeToolResult,
+	terminateWithEscalation,
 	type AgentConfig,
 	type RunEntry,
 	type RunStatus,
@@ -1047,6 +1048,11 @@ async function runAgent(
 				stdio: ["ignore", "pipe", "pipe"],
 			});
 
+			// Track real process liveness: `proc.killed` flips to true as soon as the
+			// SIGTERM request is accepted, not when the child actually exits, so it
+			// cannot decide whether the SIGKILL fallback is still needed.
+			let exited = false;
+
 			let buffer = "";
 			const flushLine = (line: string) => {
 				if (line.trim()) {
@@ -1064,22 +1070,29 @@ async function runAgent(
 			proc.stderr.on("data", (data: Buffer) => {
 				stderr += data.toString();
 			});
+			proc.on("exit", () => {
+				exited = true;
+			});
 			proc.on("close", (code) => {
 				flushLine(buffer);
 				resolve(code ?? 0);
 			});
 			proc.on("error", (err) => {
+				exited = true;
 				stderr += err.message;
 				resolve(1);
 			});
 
+			// Request a graceful stop, escalating to SIGKILL if the child is still
+			// alive after the grace period (e.g. it traps or ignores SIGTERM).
+			const stopProcess = () => {
+				terminateWithEscalation((signal) => proc.kill(signal), () => !exited);
+			};
+
 			if (opts.signal) {
 				const kill = () => {
 					wasAborted = true;
-					proc.kill("SIGTERM");
-					setTimeout(() => {
-						if (!proc.killed) proc.kill("SIGKILL");
-					}, 5000);
+					stopProcess();
 				};
 				if (opts.signal.aborted) kill();
 				else opts.signal.addEventListener("abort", kill, { once: true });
@@ -1088,10 +1101,7 @@ async function runAgent(
 			if (agent.timeoutMs > 0) {
 				timeoutTimer = setTimeout(() => {
 					wasTimedOut = true;
-					proc.kill("SIGTERM");
-					setTimeout(() => {
-						if (!proc.killed) proc.kill("SIGKILL");
-					}, 5000);
+					stopProcess();
 				}, agent.timeoutMs);
 			}
 
