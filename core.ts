@@ -594,6 +594,30 @@ export function isPidAlive(pid: number): boolean {
 }
 
 /**
+ * Terminate a child process gracefully: send SIGTERM, then escalate to SIGKILL
+ * after `graceMs` if `isAlive` still reports the process running (e.g. it traps
+ * or ignores SIGTERM).
+ *
+ * Do not use `child.killed` as the liveness signal: it flips to true as soon as
+ * the SIGTERM request is accepted, not when the process actually exits, so a
+ * child that ignores SIGTERM would never be escalated to SIGKILL (issue #1).
+ *
+ * @param sendKill Sends a signal to the process, e.g. `(s) => child.kill(s)`.
+ * @param isAlive Liveness probe; must return false once the process has exited.
+ * @param graceMs Delay before escalating to SIGKILL (default 5000).
+ */
+export function terminateWithEscalation(
+	sendKill: (signal: "SIGTERM" | "SIGKILL") => void,
+	isAlive: () => boolean,
+	graceMs = 5000,
+): void {
+	sendKill("SIGTERM");
+	setTimeout(() => {
+		if (isAlive()) sendKill("SIGKILL");
+	}, graceMs);
+}
+
+/**
  * Keep run logs only for the current session; prune other sessions whose
  * owner process is gone (from session.json pid, else any run meta parentPid).
  *
